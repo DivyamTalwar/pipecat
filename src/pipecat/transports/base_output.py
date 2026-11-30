@@ -565,6 +565,8 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 frame: The end frame signaling sender shutdown.
             """
+            await self._enqueue_buffered_audio()
+
             # Let the sink tasks process the queue until they reach this EndFrame.
             await self._clock_queue.put((float("inf"), next(self._clock_queue_counter), frame))
             await self._audio_queue.put(frame)
@@ -782,20 +784,15 @@ class BaseOutputTransport(FrameProcessor):
             tail = await self._resampler.flush() if self._resampler else b""
             last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
             self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+            await self._enqueue_buffered_audio()
 
-            if not self._audio_runs:
-                return
-
-            # The flushed tail can be longer than a chunk, so send whole chunks
-            # first and pad only what's left over.
-            while self._buffered_audio_bytes >= self._audio_chunk_size:
+        async def _enqueue_buffered_audio(self):
+            """Queue output-rate PCM, padding the final partial chunk with silence."""
+            while self._audio_runs:
                 audio, uninterruptible = self._take_audio_chunk()
-                await self._enqueue_audio_chunk(audio, uninterruptible)
-
-            if self._audio_runs:
-                audio, uninterruptible = self._take_audio_chunk()
-                padding = bytes(self._audio_chunk_size - len(audio))
-                await self._enqueue_audio_chunk(audio + padding, uninterruptible)
+                await self._enqueue_audio_chunk(
+                    audio.ljust(self._audio_chunk_size, b"\x00"), uninterruptible
+                )
 
         async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
             """Resample the frame's audio to the output sample rate."""

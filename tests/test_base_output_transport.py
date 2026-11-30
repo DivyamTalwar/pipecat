@@ -104,10 +104,12 @@ async def _make_transport(
     audio_filter: BaseAudioFilter | None = None,
     audio_out_volume: float = 1.0,
     audio_out_channels: int = 1,
+    audio_out_end_silence_secs: int = 2,
 ) -> BaseOutputTransport:
     params = TransportParams(
         audio_out_enabled=True,
         audio_out_channels=audio_out_channels,
+        audio_out_end_silence_secs=audio_out_end_silence_secs,
         audio_out_mixer=mixer,
         audio_out_filter=audio_filter,
         audio_out_sample_rate=audio_out_sample_rate,
@@ -515,6 +517,34 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             self.assertIn(BotStoppedSpeakingFrame, pushed_types)
         finally:
             await transport.cancel(CancelFrame())
+
+    async def test_end_frame_drains_pcm_that_has_not_filled_a_chunk(self):
+        transport = await _make_transport(audio_out_end_silence_secs=0)
+        try:
+            chunk_size = transport.audio_chunk_size
+            full_audio = b"\x01\x02" * (chunk_size // 2)
+            trailing_audio = b"\x03\x04" * (chunk_size // 4)
+            await transport.process_frame(
+                OutputAudioRawFrame(
+                    audio=full_audio + trailing_audio,
+                    sample_rate=transport.sample_rate,
+                    num_channels=1,
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+            end = EndFrame()
+            await asyncio.wait_for(
+                transport.process_frame(end, FrameDirection.DOWNSTREAM), timeout=1
+            )
+
+            written = [call.args[0].audio for call in transport.write_audio_frame.call_args_list]
+            expected = [full_audio, trailing_audio.ljust(chunk_size, b"\x00")]
+            self.assertEqual(list(map(_fingerprint, written)), list(map(_fingerprint, expected)))
+            downstream = [call.args[0] for call in transport.push_frame.call_args_list]
+            self.assertEqual(downstream[-2].audio, written[-1])
+            self.assertIs(downstream[-1], end)
+        finally:
+            await transport.cleanup()
 
 
 async def _make_wedging_transport(
